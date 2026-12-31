@@ -553,12 +553,18 @@ func TestParseAndFetchCursorModels(t *testing.T) {
 }
 
 func TestParseAndFetchPiModels(t *testing.T) {
-	raw := "provider   model              context  max-out  thinking  images\n" +
+	raw := "Warning: Ignoring unknown key foo in settings.json file\n" +
+		"provider   model              context  max-out  thinking  images\n" +
 		"anthropic  claude-sonnet-4-5  200K     64K      yes       yes\n" +
 		"deepseek   deepseek-chat      128K     8K       no        no\n"
 	models := parsePiModels(raw)
 	if len(models) != 2 {
 		t.Fatalf("got %d models: %+v", len(models), models)
+	}
+	for _, m := range models {
+		if strings.Contains(m.ID, "Warning") {
+			t.Fatalf("stderr warning became a model: %+v", models)
+		}
 	}
 	if models[0].ID != "anthropic/claude-sonnet-4-5" || models[0].Label != "claude-sonnet-4-5" || models[0].Note != "anthropic · 200K" {
 		t.Fatalf("models[0] = %+v", models[0])
@@ -634,6 +640,97 @@ func TestParseAndFetchPiModels(t *testing.T) {
 	}
 	if !reflect.DeepEqual(info2.Efforts, piEfforts) {
 		t.Fatalf("piModels matched default efforts = %#v, want %#v", info2.Efforts, piEfforts)
+	}
+
+	// thinking=no slashed default must adopt the matched model's empty efforts,
+	// not the piEfforts placeholder set before --list-models runs.
+	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(`{"defaultProvider":"gateway","defaultModel":"deepseek/deepseek-chat"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	infoNoThink := &ModelInfo{Kind: "pi", Efforts: allEfforts}
+	s.piModels(ctx, infoNoThink)
+	if infoNoThink.Default != "gateway/deepseek/deepseek-chat" {
+		t.Fatalf("piModels default with thinking=no slashed model = %q, want gateway/deepseek/deepseek-chat", infoNoThink.Default)
+	}
+	if infoNoThink.Efforts == nil || len(infoNoThink.Efforts) != 0 {
+		t.Fatalf("piModels thinking=no default efforts = %#v, want non-nil empty", infoNoThink.Efforts)
+	}
+
+	// stderr diagnostics may precede the --list-models table and must not
+	// become catalog entries.
+	warnScript := "#!/bin/sh\nif [ \"$1\" != \"--list-models\" ] || [ \"$2\" != \"--offline\" ]; then exit 2; fi\n" +
+		"printf 'Warning: Ignoring unknown key foo in settings.json file\\n" +
+		"provider  model                   context  max-out  thinking  images\\n" +
+		"gateway   openai/gpt-5            200K     64K      yes       yes\\n" +
+		"gateway   deepseek/deepseek-chat  128K     8K       no        no\\n' >&2\n"
+	if err := os.WriteFile(fakeBin, []byte(warnScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(`{"defaultProvider":"gateway","defaultModel":"openai/gpt-5"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	infoWarn := &ModelInfo{Kind: "pi", Efforts: allEfforts}
+	s.piModels(ctx, infoWarn)
+	if len(infoWarn.Models) != 2 || infoWarn.Models[0].ID != "gateway/openai/gpt-5" || infoWarn.Models[1].ID != "gateway/deepseek/deepseek-chat" {
+		t.Fatalf("piModels with stderr warning = %+v", infoWarn.Models)
+	}
+
+	// Versions that print the table on stdout should ignore stderr warnings.
+	stdoutWarnScript := "#!/bin/sh\nif [ \"$1\" != \"--list-models\" ] || [ \"$2\" != \"--offline\" ]; then exit 2; fi\n" +
+		"printf 'Warning: Ignoring unknown key foo in settings.json file\\n' >&2\n" +
+		"printf 'provider   model              context  max-out  thinking  images\\n" +
+		"anthropic  claude-sonnet-4-5  200K     64K      yes       yes\\n" +
+		"deepseek   deepseek-chat      128K     8K       no        no\\n'\n"
+	if err := os.WriteFile(fakeBin, []byte(stdoutWarnScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(`{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	infoStdout := &ModelInfo{Kind: "pi", Efforts: allEfforts}
+	s.piModels(ctx, infoStdout)
+	if len(infoStdout.Models) != 2 || infoStdout.Models[0].ID != "anthropic/claude-sonnet-4-5" {
+		t.Fatalf("piModels stdout table with stderr warning = %+v", infoStdout.Models)
+	}
+
+	// Self-prefixed model IDs: defaultProvider nvidia + defaultModel
+	// nvidia/nemotron-... must match catalog ID nvidia/nvidia/nemotron-...
+	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(`{"defaultProvider":"nvidia","defaultModel":"nvidia/nemotron-3.5-super-vl-120b-a12b"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nvidiaScript := "#!/bin/sh\nif [ \"$1\" != \"--list-models\" ] || [ \"$2\" != \"--offline\" ]; then exit 2; fi\n" +
+		"printf 'provider  model                                      context  max-out  thinking  images\\n" +
+		"nvidia    nvidia/nemotron-3.5-super-vl-120b-a12b     128K     8K       no        no\\n'\n"
+	if err := os.WriteFile(fakeBin, []byte(nvidiaScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infoNvidia := &ModelInfo{Kind: "pi", Efforts: allEfforts}
+	s.piModels(ctx, infoNvidia)
+	if infoNvidia.Default != "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b" {
+		t.Fatalf("piModels self-prefixed default = %q, want nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", infoNvidia.Default)
+	}
+	if len(infoNvidia.Models) != 1 || infoNvidia.Models[0].ID != "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b" {
+		t.Fatalf("piModels self-prefixed catalog = %+v", infoNvidia.Models)
+	}
+	if infoNvidia.Efforts == nil || len(infoNvidia.Efforts) != 0 {
+		t.Fatalf("piModels self-prefixed thinking=no efforts = %#v, want non-nil empty", infoNvidia.Efforts)
+	}
+
+	// Hand-edited defaultModel already including the provider prefix should
+	// still match without doubling it.
+	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(`{"defaultProvider":"anthropic","defaultModel":"anthropic/claude-sonnet-4-5"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infoPrefixed := &ModelInfo{Kind: "pi", Efforts: allEfforts}
+	s.piModels(ctx, infoPrefixed)
+	if infoPrefixed.Default != "anthropic/claude-sonnet-4-5" {
+		t.Fatalf("piModels hand-edited prefixed default = %q, want anthropic/claude-sonnet-4-5", infoPrefixed.Default)
+	}
+	if !reflect.DeepEqual(infoPrefixed.Efforts, piEfforts) {
+		t.Fatalf("piModels hand-edited prefixed efforts = %#v, want %#v", infoPrefixed.Efforts, piEfforts)
 	}
 }
 

@@ -1472,7 +1472,11 @@ func parsePiModels(raw string) []ModelOpt {
 		model := strings.TrimSpace(fields[1])
 		ctxCol := strings.TrimSpace(fields[2])
 		thinking := strings.TrimSpace(fields[len(fields)-2])
-		if provider == "" || model == "" {
+		images := strings.TrimSpace(fields[len(fields)-1])
+		if provider == "" || model == "" || strings.HasSuffix(provider, ":") {
+			continue
+		}
+		if !piModelFlag(thinking) || !piModelFlag(images) {
 			continue
 		}
 		id := provider + "/" + model
@@ -1501,11 +1505,20 @@ func parsePiModels(raw string) []ModelOpt {
 	return out
 }
 
-func readPiSettings(home string) (defModel, defEffort string) {
+func piModelFlag(s string) bool {
+	switch strings.ToLower(s) {
+	case "yes", "no", "true", "false":
+		return true
+	default:
+		return false
+	}
+}
+
+func readPiSettings(home string) (defModel, defEffort, defProvider, rawModel string) {
 	root := envOr("PI_CODING_AGENT_DIR", filepath.Join(home, ".pi", "agent"))
 	b, err := os.ReadFile(filepath.Join(root, "settings.json"))
 	if err != nil {
-		return "", ""
+		return "", "", "", ""
 	}
 	var cfg struct {
 		DefaultProvider      string `json:"defaultProvider"`
@@ -1513,7 +1526,7 @@ func readPiSettings(home string) (defModel, defEffort string) {
 		DefaultThinkingLevel string `json:"defaultThinkingLevel"`
 	}
 	if json.Unmarshal(b, &cfg) != nil {
-		return "", ""
+		return "", "", "", ""
 	}
 	m := strings.TrimSpace(cfg.DefaultModel)
 	p := strings.TrimSpace(cfg.DefaultProvider)
@@ -1525,16 +1538,18 @@ func readPiSettings(home string) (defModel, defEffort string) {
 				eff = suf
 			}
 		}
+		rawModel = m
 		if p != "" && !strings.HasPrefix(m, p+"/") {
 			m = p + "/" + m
 		}
 	}
-	return m, eff
+	return m, eff, p, rawModel
 }
 
 func (s *Server) piModels(ctx context.Context, info *ModelInfo) {
 	info.Efforts = append([]string(nil), piEfforts...)
-	info.Default, info.DefaultEffort = readPiSettings(s.home)
+	var defProvider, rawModel string
+	info.Default, info.DefaultEffort, defProvider, rawModel = readPiSettings(s.home)
 
 	bin := findBin("pi", s.home)
 	if bin == "" {
@@ -1548,20 +1563,37 @@ func (s *Server) piModels(ctx context.Context, info *ModelInfo) {
 	}
 	cmd.Env = append(piEnv(os.Environ()), "NO_COLOR=1")
 	cmd.WaitDelay = 500 * time.Millisecond
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
 		return
 	}
-	models := parsePiModels(string(out))
+	models := parsePiModels(stdout.String())
+	if len(models) == 0 {
+		models = parsePiModels(stderr.String())
+	}
 	if len(models) == 0 {
 		return
 	}
 	info.Models = models
 	if info.Default != "" {
+		matched := false
 		for _, m := range models {
 			if m.ID == info.Default {
 				info.Efforts = append([]string{}, m.Efforts...)
+				matched = true
 				break
+			}
+		}
+		if !matched && defProvider != "" && rawModel != "" {
+			alt := defProvider + "/" + rawModel
+			for _, m := range models {
+				if m.ID == alt {
+					info.Default = m.ID
+					info.Efforts = append([]string{}, m.Efforts...)
+					break
+				}
 			}
 		}
 	}
